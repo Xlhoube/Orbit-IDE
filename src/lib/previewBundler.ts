@@ -103,6 +103,7 @@ export function buildPreviewHtml(files: Record<string, string>): {
       const importMap: Record<string, string> = {
         react: "https://esm.sh/react@19.0.0",
         "react/jsx-runtime": "https://esm.sh/react@19.0.0/jsx-runtime",
+        "react/jsx-dev-runtime": "https://esm.sh/react@19.0.0/jsx-dev-runtime",
         "react-dom": "https://esm.sh/react-dom@19.0.0",
         "react-dom/client": "https://esm.sh/react-dom@19.0.0/client",
         "lucide-react": "https://esm.sh/lucide-react@0.468.0?external=react",
@@ -112,7 +113,8 @@ export function buildPreviewHtml(files: Record<string, string>): {
 
       for (const [filePath, rawContent] of Object.entries(files)) {
         if (filePath.endsWith(".css")) {
-          collectedCss.push(`/* ${filePath} */\n${rawContent}`);
+          const cleanedCss = rawContent.replace(/@import\s+["']tailwindcss["'];?/gi, "");
+          collectedCss.push(`/* ${filePath} */\n${cleanedCss}`);
           importMap[`/__vfs/${filePath}`] = toBase64DataUrl("export default {};");
           continue;
         }
@@ -162,7 +164,9 @@ import App from "/__vfs/src/App.tsx";
 const rootEl = document.getElementById("root") || document.body.appendChild(document.createElement("div"));
 createRoot(rootEl).render(React.createElement(App));
 </script>`
-          : `<script type="module" src="/__vfs/${entryCandidate}"></script>`;
+          : `<script type="module">
+import "/__vfs/${entryCandidate}";
+</script>`;
 
       let html = baseHtml.replace(
         /<script\s+type="module"\s+src="[^"]*"\s*><\/script>/gi,

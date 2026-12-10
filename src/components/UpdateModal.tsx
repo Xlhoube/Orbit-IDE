@@ -45,6 +45,7 @@ export function UpdateModal({
   const [rebuildExe, setRebuildExe] = useState(true);
   const [autoLog, setAutoLog] = useState<string | null>(null);
   const [autoOk, setAutoOk] = useState<boolean | null>(null);
+  const [needsSourceFolder, setNeedsSourceFolder] = useState(false);
   const [showCloudCmd, setShowCloudCmd] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
@@ -76,6 +77,7 @@ export function UpdateModal({
 
     setUpdatingAuto(true);
     setAutoOk(null);
+    setNeedsSourceFolder(false);
     setShowCloudCmd(false);
 
     if (isElectron && window.orbitDesktop?.updateAndBuildExe) {
@@ -92,6 +94,7 @@ export function UpdateModal({
           buildExe: rebuildExe,
         });
         setAutoOk(res.ok);
+        if (res.needsSourceFolder) setNeedsSourceFolder(true);
         setAutoLog(
           res.ok
             ? res.output || "Orbit IDE atualizado automaticamente com sucesso."
@@ -335,6 +338,26 @@ export function UpdateModal({
                       </>
                     )}
                   </button>
+
+                  {needsSourceFolder && isElectron && window.orbitDesktop?.selectSourceRoot && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const picked = await window.orbitDesktop?.selectSourceRoot?.();
+                        if (picked?.ok) {
+                          setNeedsSourceFolder(false);
+                          setAutoOk(null);
+                          setAutoLog(`Pasta configurada: ${picked.sourceRoot}`);
+                        } else if (picked?.error) {
+                          setAutoLog(picked.error);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Selecionar pasta Orbit
+                    </button>
+                  )}
 
                   {autoOk && isElectron && rebuildExe && (
                     <button

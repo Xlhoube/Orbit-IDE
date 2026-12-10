@@ -3,8 +3,10 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FolderOpen,
   GitBranch,
   Github,
+  KeyRound,
   Loader2,
   LogOut,
   Plus,
@@ -44,6 +46,21 @@ interface GitHubModalProps {
   onCheckUpdatesNow: () => void;
 }
 
+async function readJsonSafely<T>(res: Response): Promise<T> {
+  const raw = await res.text();
+  if (!raw.trim()) return {} as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    if (raw.trim().startsWith("<")) {
+      throw new Error(
+        "O servidor local retornou HTML em vez de JSON. Recompile ou atualize o aplicativo desktop para ativar a integração GitHub no .exe."
+      );
+    }
+    throw new Error("Resposta inválida recebida do servidor.");
+  }
+}
+
 export function GitHubModal({
   open,
   onClose,
@@ -54,6 +71,9 @@ export function GitHubModal({
   onUpdateRepoSaved,
   onCheckUpdatesNow,
 }: GitHubModalProps) {
+  const isElectron = Boolean(window.orbitDesktop?.isElectron);
+  const [desktopTokenMode, setDesktopTokenMode] = useState(isElectron);
+  const [desktopToken, setDesktopToken] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
@@ -65,6 +85,7 @@ export function GitHubModal({
   const [pushMode, setPushMode] = useState<"workspace" | "self">("workspace");
   const [includeWorkflow, setIncludeWorkflow] = useState(true);
   const [needsWorkflowReauth, setNeedsWorkflowReauth] = useState(false);
+  const [needsSourceFolder, setNeedsSourceFolder] = useState(false);
   const [commitMessage, setCommitMessage] = useState("Atualizar projeto pelo Orbit IDE");
 
   const [showNewRepo, setShowNewRepo] = useState(false);
@@ -99,10 +120,14 @@ export function GitHubModal({
     try {
       const statusRes = await fetch("/api/auth/status", { credentials: "include" });
       if (!statusRes.ok) return;
-      const data = (await statusRes.json()) as {
+      const data = await readJsonSafely<{
         connected: boolean;
+        desktopTokenMode?: boolean;
         user?: GitHubUser;
-      };
+      }>(statusRes);
+      if (data.desktopTokenMode) {
+        setDesktopTokenMode(true);
+      }
       if (data.connected && data.user) {
         onUserChange(data.user);
       } else {
@@ -118,7 +143,7 @@ export function GitHubModal({
     setError(null);
     try {
       const res = await fetch("/api/github/repos", { credentials: "include" });
-      const data = (await res.json()) as { repos?: GitHubRepo[]; error?: string };
+      const data = await readJsonSafely<{ repos?: GitHubRepo[]; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || "Erro ao carregar repositórios.");
       }
@@ -174,7 +199,18 @@ export function GitHubModal({
     setConnecting(true);
     try {
       const response = await fetch("/api/auth/url", { credentials: "include" });
-      const data = (await response.json()) as { url?: string; error?: string };
+      const data = await readJsonSafely<{
+        url?: string;
+        desktopTokenMode?: boolean;
+        error?: string;
+      }>(response);
+
+      if (data.desktopTokenMode) {
+        setDesktopTokenMode(true);
+        setConnecting(false);
+        return;
+      }
+
       if (!response.ok || !data.url) {
         throw new Error(data.error || "Não foi possível iniciar o OAuth do GitHub.");
       }
@@ -198,6 +234,47 @@ export function GitHubModal({
     } catch (err) {
       setConnecting(false);
       setError(err instanceof Error ? err.message : "Erro ao conectar GitHub.");
+    }
+  }
+
+  async function handleConnectDesktopToken(e: React.FormEvent) {
+    e.preventDefault();
+    const token = desktopToken.trim();
+    if (!token || connecting) return;
+
+    setError(null);
+    setConnecting(true);
+    try {
+      const res = await fetch("/api/auth/token", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      const data = await readJsonSafely<{
+        ok?: boolean;
+        user?: GitHubUser;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.user) {
+        throw new Error(data.error || "Falha ao autenticar token do GitHub.");
+      }
+      setDesktopToken("");
+      onUserChange(data.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao validar token do GitHub.");
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  function handleOpenTokenPage() {
+    const url =
+      "https://github.com/settings/tokens/new?description=Orbit+IDE&scopes=repo,workflow,read:user";
+    if (window.orbitDesktop?.openExternal) {
+      void window.orbitDesktop.openExternal(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
     }
   }
 
@@ -233,7 +310,7 @@ export function GitHubModal({
           isPrivate: newRepoPrivate,
         }),
       });
-      const data = (await res.json()) as { repo?: GitHubRepo; error?: string };
+      const data = await readJsonSafely<{ repo?: GitHubRepo; error?: string }>(res);
       if (!res.ok || !data.repo) {
         throw new Error(data.error || "Erro ao criar repositório.");
       }
@@ -263,6 +340,7 @@ export function GitHubModal({
     setPushing(true);
     setError(null);
     setNeedsWorkflowReauth(false);
+    setNeedsSourceFolder(false);
     setPushResult(null);
 
     try {
@@ -290,7 +368,7 @@ export function GitHubModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as {
+      const data = await readJsonSafely<{
         ok?: boolean;
         commitSha?: string;
         commitUrl?: string;
@@ -299,10 +377,14 @@ export function GitHubModal({
         filesPushed?: number;
         error?: string;
         requiresReauth?: boolean;
-      };
+        needsSourceFolder?: boolean;
+      }>(res);
       if (!res.ok || !data.ok) {
         if (data.requiresReauth) {
           setNeedsWorkflowReauth(true);
+        }
+        if (data.needsSourceFolder) {
+          setNeedsSourceFolder(true);
         }
         throw new Error(data.error || "Falha ao enviar para o repositório.");
       }
@@ -376,11 +458,13 @@ export function GitHubModal({
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={handleConnect}
+                    onClick={desktopTokenMode ? handleLogout : handleConnect}
                     disabled={connecting}
                     className="px-2.5 py-1 text-[11px] font-medium rounded bg-slate-900 dark:bg-blue-600 text-white hover:opacity-90"
                   >
-                    Autorizar permissão workflow
+                    {desktopTokenMode
+                      ? "Trocar token (com workflow)"
+                      : "Autorizar permissão workflow"}
                   </button>
                   <button
                     type="button"
@@ -395,64 +479,141 @@ export function GitHubModal({
                   </button>
                 </div>
               )}
+              {needsSourceFolder && window.orbitDesktop?.selectSourceRoot && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await window.orbitDesktop?.selectSourceRoot?.();
+                      if (picked?.ok) {
+                        setNeedsSourceFolder(false);
+                        setError(null);
+                      } else if (picked?.error) {
+                        setError(picked.error);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-500 text-white"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    Selecionar pasta do Orbit IDE
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
           {!user ? (
-            <div className="space-y-4">
-              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Conecte sua conta do GitHub via OAuth 2.0 para listar seus repositórios,
-                criar novos repositórios e enviar os arquivos do projeto diretamente como
-                commits.
-              </p>
+            desktopTokenMode ? (
+              <form onSubmit={handleConnectDesktopToken} className="space-y-3.5">
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  No aplicativo Desktop (.exe), conecte sua conta usando um{" "}
+                  <strong>Token de Acesso Pessoal do GitHub</strong> (armazenado
+                  criptografado localmente pelo sistema).
+                </p>
 
-              <button
-                type="button"
-                onClick={handleConnect}
-                disabled={connecting}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 text-white transition-colors disabled:opacity-50"
-              >
-                {connecting ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Conectando no GitHub...
-                  </>
-                ) : (
-                  <>
-                    <Github className="w-4 h-4" />
-                    Conectar conta GitHub
-                  </>
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={handleOpenTokenPage}
+                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-blue-500" />
+                  1. Gerar Token no GitHub (repo + workflow)
+                </button>
 
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                  <span>URL de Callback para o GitHub OAuth App:</span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await navigator.clipboard.writeText(callbackUrl);
-                      setCopiedCallback(true);
-                      setTimeout(() => setCopiedCallback(false), 1800);
-                    }}
-                    className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="gh-desktop-token"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    {copiedCallback ? (
-                      <>
-                        <Check className="w-3 h-3" /> Copiado
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" /> Copiar
-                      </>
-                    )}
-                  </button>
+                    2. Cole seu token gerado:
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="gh-desktop-token"
+                      type="password"
+                      value={desktopToken}
+                      onChange={(e) => setDesktopToken(e.target.value)}
+                      placeholder="ghp_... ou github_pat_..."
+                      className="w-full pl-8 pr-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
                 </div>
-                <code className="block p-2 rounded bg-slate-100 dark:bg-slate-900 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
-                  {callbackUrl}
-                </code>
+
+                <button
+                  type="submit"
+                  disabled={!desktopToken.trim() || connecting}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 text-white transition-colors disabled:opacity-50"
+                >
+                  {connecting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Validando token...
+                    </>
+                  ) : (
+                    <>
+                      <Github className="w-4 h-4" />
+                      Conectar conta GitHub
+                    </>
+                  )}
+                </button>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  Conecte sua conta do GitHub via OAuth 2.0 para listar seus repositórios,
+                  criar novos repositórios e enviar os arquivos do projeto diretamente como
+                  commits.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={handleConnect}
+                  disabled={connecting}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 text-white transition-colors disabled:opacity-50"
+                >
+                  {connecting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Conectando no GitHub...
+                    </>
+                  ) : (
+                    <>
+                      <Github className="w-4 h-4" />
+                      Conectar conta GitHub
+                    </>
+                  )}
+                </button>
+
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>URL de Callback para o GitHub OAuth App:</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(callbackUrl);
+                        setCopiedCallback(true);
+                        setTimeout(() => setCopiedCallback(false), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                    >
+                      {copiedCallback ? (
+                        <>
+                          <Check className="w-3 h-3" /> Copiado
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" /> Copiar
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <code className="block p-2 rounded bg-slate-100 dark:bg-slate-900 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
+                    {callbackUrl}
+                  </code>
+                </div>
               </div>
-            </div>
+            )
           ) : (
             <div className="space-y-4">
               {/* Connected User Bar */}

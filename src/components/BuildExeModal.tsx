@@ -11,6 +11,7 @@ export function BuildExeModal({ open, onClose }: BuildExeModalProps) {
   const [building, setBuilding] = useState(false);
   const [buildOutput, setBuildOutput] = useState<string | null>(null);
   const [buildOk, setBuildOk] = useState<boolean | null>(null);
+  const [needsSourceFolder, setNeedsSourceFolder] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   if (!open) return null;
@@ -21,11 +22,13 @@ export function BuildExeModal({ open, onClose }: BuildExeModalProps) {
   async function handleDesktopBuild() {
     if (!window.orbitDesktop?.buildDesktopExe || building) return;
     setBuilding(true);
+    setNeedsSourceFolder(false);
     setBuildOutput("Atualizando build web e compilando executável em release/...");
     setBuildOk(null);
     try {
       const res = await window.orbitDesktop.buildDesktopExe();
       setBuildOk(res.ok);
+      if (res.needsSourceFolder) setNeedsSourceFolder(true);
       setBuildOutput(
         res.ok
           ? res.output || "Executável gerado com sucesso na pasta release/."
@@ -77,7 +80,7 @@ export function BuildExeModal({ open, onClose }: BuildExeModalProps) {
                 na pasta <code className="font-mono">release/</code>.
               </p>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={building}
@@ -96,6 +99,26 @@ export function BuildExeModal({ open, onClose }: BuildExeModalProps) {
                     </>
                   )}
                 </button>
+
+                {needsSourceFolder && window.orbitDesktop?.selectSourceRoot && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await window.orbitDesktop?.selectSourceRoot?.();
+                      if (picked?.ok) {
+                        setNeedsSourceFolder(false);
+                        setBuildOk(null);
+                        setBuildOutput(`Pasta configurada: ${picked.sourceRoot}`);
+                      } else if (picked?.error) {
+                        setBuildOutput(picked.error);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Selecionar pasta Orbit
+                  </button>
+                )}
 
                 {buildOk && (
                   <button

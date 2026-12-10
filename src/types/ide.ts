@@ -1,4 +1,4 @@
-export type AgentEngineMode = "integrated" | "chrome-nano" | "web-bridge";
+export type AgentEngineMode = "auto" | "integrated" | "chrome-nano" | "web-bridge";
 
 export interface ProjectTemplate {
   id: string;

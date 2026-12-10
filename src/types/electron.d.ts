@@ -7,6 +7,13 @@ export interface OrbitDesktopBridge {
     folderPath?: string;
     files?: Record<string, string>;
   }>;
+  getSourceRoot: () => Promise<{ sourceRoot: string | null }>;
+  selectSourceRoot: () => Promise<{
+    canceled?: boolean;
+    ok?: boolean;
+    sourceRoot?: string;
+    error?: string;
+  }>;
   writeFile: (
     folderPath: string,
     relativePath: string,
@@ -29,6 +36,7 @@ export interface OrbitDesktopBridge {
   }>;
   buildDesktopExe: () => Promise<{
     ok: boolean;
+    needsSourceFolder?: boolean;
     output?: string;
     error?: string;
   }>;
@@ -39,6 +47,7 @@ export interface OrbitDesktopBridge {
     buildExe?: boolean;
   }) => Promise<{
     ok: boolean;
+    needsSourceFolder?: boolean;
     output?: string;
     error?: string;
   }>;

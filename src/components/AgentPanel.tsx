@@ -35,6 +35,7 @@ interface AgentPanelProps {
   onUpdateMessage: (id: string, updater: (prev: ChatMessage) => ChatMessage) => void;
   onApplyChanges: (messageId: string, changes: ProposedChange[]) => void;
   onRejectChanges: (messageId: string) => void;
+  onRevertChanges: (messageId: string, changes: ProposedChange[]) => void;
   onInspectDiff: (change: ProposedChange, messageId: string) => void;
   onOpenBridgeHelp: () => void;
   onOpenMemoryFile: () => void;
@@ -59,6 +60,7 @@ export function AgentPanel({
   onUpdateMessage,
   onApplyChanges,
   onRejectChanges,
+  onRevertChanges,
   onInspectDiff,
   onOpenBridgeHelp,
   onOpenMemoryFile,
@@ -66,7 +68,9 @@ export function AgentPanel({
   onDraftPromptChange,
 }: AgentPanelProps) {
   const [isRunning, setIsRunning] = useState(false);
+  const [autoApply, setAutoApply] = useState(true);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
+  const [integratedAvailable, setIntegratedAvailable] = useState<boolean | null>(null);
   const [chromeStatus, setChromeStatus] = useState<{
     status: ChromeNanoStatus;
     detail: string;
@@ -82,7 +86,22 @@ export function AgentPanel({
 
   useEffect(() => {
     checkChromeGeminiAvailability().then(setChromeStatus);
+    fetch("/api/health")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { integratedGeminiAvailable?: boolean } | null) => {
+        setIntegratedAvailable(Boolean(data?.integratedGeminiAvailable));
+      })
+      .catch(() => {
+        setIntegratedAvailable(false);
+      });
   }, []);
+
+  const autoResolvedEngine: "integrated" | "chrome-nano" | "web-bridge" =
+    integratedAvailable
+      ? "integrated"
+      : chromeStatus.status === "available" || chromeStatus.status === "downloadable"
+      ? "chrome-nano"
+      : "web-bridge";
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -174,10 +193,46 @@ export function AgentPanel({
             changes: finalChanges,
             changesStatus: finalChanges.length > 0 ? "pending" : undefined,
           }));
+          if (autoApply && finalChanges.length > 0) {
+            onApplyChanges(assistantId, finalChanges);
+          }
         } else if (eventName === "error") {
           throw new Error(payload.error || "Erro na execução do agente.");
         }
       }
+    }
+  }
+
+  async function activateWebBridgeFallback(userText: string, reasonNote?: string) {
+    const prompt = buildStructuredCodePrompt(
+      userText,
+      files,
+      activeFile,
+      consoleErrors
+    );
+    setGeneratedWebPrompt(prompt);
+    if (window.orbitDesktop?.isElectron) {
+      const sendRes = await window.orbitDesktop.sendToGeminiWeb(prompt);
+      if (!sendRes.ok && sendRes.error) {
+        setBridgeError(sendRes.error);
+      }
+    } else {
+      try {
+        await navigator.clipboard.writeText(prompt);
+        setCopiedPrompt(true);
+        setTimeout(() => setCopiedPrompt(false), 2000);
+      } catch {
+        // User can copy via button
+      }
+    }
+    if (reasonNote) {
+      onAddMessage({
+        id: `a_auto_${Date.now()}`,
+        role: "assistant",
+        text: reasonNote,
+        engine: "web-bridge",
+        timestamp: Date.now(),
+      });
     }
   }
 
@@ -188,36 +243,23 @@ export function AgentPanel({
 
     setBridgeError(null);
 
-    if (engine === "web-bridge") {
-      const prompt = buildStructuredCodePrompt(
-        userText,
-        files,
-        activeFile,
-        consoleErrors
-      );
-      setGeneratedWebPrompt(prompt);
-      if (window.orbitDesktop?.isElectron) {
-        const sendRes = await window.orbitDesktop.sendToGeminiWeb(prompt);
-        if (!sendRes.ok && sendRes.error) {
-          setBridgeError(sendRes.error);
-        }
-      } else {
-        try {
-          await navigator.clipboard.writeText(prompt);
-          setCopiedPrompt(true);
-          setTimeout(() => setCopiedPrompt(false), 2000);
-        } catch {
-          // User can copy via button
-        }
-      }
+    const targetMode = engine === "auto" ? autoResolvedEngine : engine;
+
+    if (targetMode === "web-bridge") {
       onAddMessage({
         id: `u_${Date.now()}`,
         role: "user",
         text: userText,
-        engine: "web-bridge",
+        engine,
         timestamp: Date.now(),
       });
       onDraftPromptChange("");
+      await activateWebBridgeFallback(
+        userText,
+        engine === "auto"
+          ? "Modo Automático selecionou o Gemini Web: o prompt foi preparado abaixo (e copiado para a área de transferência). Cole no gemini.google.com e traga a resposta para aplicar."
+          : undefined
+      );
       return;
     }
 
@@ -233,7 +275,7 @@ export function AgentPanel({
       id: assistantId,
       role: "assistant",
       text: "",
-      engine,
+      engine: targetMode,
       timestamp: Date.now(),
       tools: [],
     };
@@ -243,33 +285,93 @@ export function AgentPanel({
     onDraftPromptChange("");
     setIsRunning(true);
     setLiveStatus(
-      engine === "chrome-nano"
+      targetMode === "chrome-nano"
         ? "Executando Gemini Nano no navegador..."
         : "Conectando ao agente Gemini..."
     );
 
     try {
-      if (engine === "chrome-nano") {
-        const result = await runChromeGeminiAgent(
-          userText,
-          files,
-          activeFile,
-          consoleErrors,
-          (partial) => {
+      if (targetMode === "chrome-nano") {
+        try {
+          const result = await runChromeGeminiAgent(
+            userText,
+            files,
+            activeFile,
+            consoleErrors,
+            (partial) => {
+              onUpdateMessage(assistantId, (prev) => ({
+                ...prev,
+                text: partial,
+              }));
+            }
+          );
+          onUpdateMessage(assistantId, (prev) => ({
+            ...prev,
+            text: result.explanation,
+            changes: result.changes,
+            changesStatus: result.changes.length > 0 ? "pending" : undefined,
+          }));
+          if (autoApply && result.changes.length > 0) {
+            onApplyChanges(assistantId, result.changes);
+          }
+        } catch (nanoErr) {
+          if (engine === "auto") {
+            setLiveStatus("Chrome Nano indisponível, alternando para Gemini Web...");
             onUpdateMessage(assistantId, (prev) => ({
               ...prev,
-              text: partial,
+              text: "Chrome Nano não pôde iniciar sessão; alternado automaticamente para Gemini Web. O prompt foi gerado abaixo (e copiado) para você colar no gemini.google.com.",
             }));
+            await activateWebBridgeFallback(userText);
+          } else {
+            throw nanoErr;
           }
-        );
-        onUpdateMessage(assistantId, (prev) => ({
-          ...prev,
-          text: result.explanation,
-          changes: result.changes,
-          changesStatus: result.changes.length > 0 ? "pending" : undefined,
-        }));
+        }
       } else {
-        await runIntegratedAgent(userText, assistantId);
+        try {
+          await runIntegratedAgent(userText, assistantId);
+        } catch (intErr) {
+          if (engine === "auto") {
+            if (
+              chromeStatus.status === "available" ||
+              chromeStatus.status === "downloadable"
+            ) {
+              setLiveStatus("API Integrada indisponível, tentando Chrome Nano...");
+              try {
+                const nanoRes = await runChromeGeminiAgent(
+                  userText,
+                  files,
+                  activeFile,
+                  consoleErrors,
+                  (partial) => {
+                    onUpdateMessage(assistantId, (prev) => ({
+                      ...prev,
+                      text: partial,
+                    }));
+                  }
+                );
+                onUpdateMessage(assistantId, (prev) => ({
+                  ...prev,
+                  text: nanoRes.explanation,
+                  changes: nanoRes.changes,
+                  changesStatus: nanoRes.changes.length > 0 ? "pending" : undefined,
+                }));
+                if (autoApply && nanoRes.changes.length > 0) {
+                  onApplyChanges(assistantId, nanoRes.changes);
+                }
+                return;
+              } catch {
+                // Fall through to Gemini Web below
+              }
+            }
+            onUpdateMessage(assistantId, (prev) => ({
+              ...prev,
+              text: "API Integrada indisponível no momento; alternado automaticamente para Gemini Web. O prompt foi preparado abaixo para uso no gemini.google.com.",
+            }));
+            await activateWebBridgeFallback(userText);
+          } else {
+            throw intErr;
+          }
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Erro ao executar agente.";
@@ -296,8 +398,9 @@ export function AgentPanel({
     }
 
     setBridgeError(null);
+    const webMsgId = `a_web_${Date.now()}`;
     onAddMessage({
-      id: `a_web_${Date.now()}`,
+      id: webMsgId,
       role: "assistant",
       text: explanation,
       engine: "web-bridge",
@@ -305,6 +408,9 @@ export function AgentPanel({
       changes,
       changesStatus: "pending",
     });
+    if (autoApply && changes.length > 0) {
+      onApplyChanges(webMsgId, changes);
+    }
     setPastedResponse("");
     setGeneratedWebPrompt(null);
   }
@@ -363,16 +469,29 @@ export function AgentPanel({
         </div>
 
         <div
-          className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+          className="flex items-center gap-0.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
           role="tablist"
           aria-label="Motor do Agente"
         >
           <button
             type="button"
             role="tab"
+            aria-selected={engine === "auto"}
+            onClick={() => onEngineChange("auto")}
+            className={`flex-1 px-1.5 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
+              engine === "auto"
+                ? "bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs"
+                : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+            }`}
+          >
+            Automático
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={engine === "integrated"}
             onClick={() => onEngineChange("integrated")}
-            className={`px-2 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
+            className={`flex-1 px-1.5 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
               engine === "integrated"
                 ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs"
                 : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
@@ -385,20 +504,20 @@ export function AgentPanel({
             role="tab"
             aria-selected={engine === "chrome-nano"}
             onClick={() => onEngineChange("chrome-nano")}
-            className={`px-2 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
+            className={`flex-1 px-1.5 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
               engine === "chrome-nano"
                 ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs"
                 : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
             }`}
           >
-            Chrome Nano
+            Nano
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={engine === "web-bridge"}
             onClick={() => onEngineChange("web-bridge")}
-            className={`px-2 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
+            className={`flex-1 px-1.5 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap truncate ${
               engine === "web-bridge"
                 ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs"
                 : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
@@ -408,28 +527,65 @@ export function AgentPanel({
           </button>
         </div>
 
-        {engine === "chrome-nano" && (
-          <div className="text-[11px] leading-snug text-slate-600 dark:text-slate-400">
-            Status no navegador:{" "}
-            <span
-              className={
-                chromeStatus.status === "available"
-                  ? "text-emerald-600 dark:text-emerald-400 font-medium"
-                  : chromeStatus.status === "downloadable" ||
-                    chromeStatus.status === "downloading"
-                  ? "text-amber-600 dark:text-amber-400 font-medium"
-                  : "text-red-600 dark:text-red-400 font-medium"
-              }
-            >
-              {chromeStatus.status === "available"
-                ? "Disponível"
-                : chromeStatus.status === "downloadable"
-                ? "Pronto para baixar"
-                : chromeStatus.status === "downloading"
-                ? "Baixando modelo"
-                : "Indisponível"}
+        {engine === "auto" && (
+          <div className="text-[11px] leading-snug text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+            <span>
+              Gestão automática · ativo:{" "}
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                {integratedAvailable === null
+                  ? "detectando..."
+                  : autoResolvedEngine === "integrated"
+                  ? "API Integrada"
+                  : autoResolvedEngine === "chrome-nano"
+                  ? "Chrome Nano"
+                  : "Gemini Web"}
+              </span>
             </span>
-            <span className="block mt-0.5 text-slate-500">{chromeStatus.detail}</span>
+          </div>
+        )}
+
+        {engine === "chrome-nano" && (
+          <div className="text-[11px] leading-snug text-slate-600 dark:text-slate-400 space-y-1.5">
+            <div>
+              Status no navegador:{" "}
+              <span
+                className={
+                  chromeStatus.status === "available"
+                    ? "text-emerald-600 dark:text-emerald-400 font-medium"
+                    : chromeStatus.status === "downloadable" ||
+                      chromeStatus.status === "downloading"
+                    ? "text-amber-600 dark:text-amber-400 font-medium"
+                    : "text-red-600 dark:text-red-400 font-medium"
+                }
+              >
+                {chromeStatus.status === "available"
+                  ? "Disponível"
+                  : chromeStatus.status === "downloadable"
+                  ? "Pronto para baixar"
+                  : chromeStatus.status === "downloading"
+                  ? "Baixando modelo"
+                  : "Indisponível"}
+              </span>
+              <span className="block mt-0.5 text-slate-500">{chromeStatus.detail}</span>
+            </div>
+            {chromeStatus.status === "unavailable" && (
+              <div className="flex items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => onEngineChange("auto")}
+                  className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-medium"
+                >
+                  Usar Automático
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEngineChange("web-bridge")}
+                  className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Usar Gemini Web
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -563,6 +719,20 @@ export function AgentPanel({
                           </button>
                         </div>
                       )}
+                      {msg.changesStatus === "applied" && (
+                        <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-[11px]">
+                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                            Alterações aplicadas no projeto
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onRevertChanges(msg.id, msg.changes!)}
+                            className="text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:underline"
+                          >
+                            Desfazer
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -579,7 +749,9 @@ export function AgentPanel({
         )}
 
         {/* Web Bridge Interactive Relay Box */}
-        {engine === "web-bridge" && (
+        {(engine === "web-bridge" ||
+          (engine === "auto" &&
+            (autoResolvedEngine === "web-bridge" || Boolean(generatedWebPrompt)))) && (
           <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111622] p-3 space-y-2.5">
             {window.orbitDesktop?.isElectron && (
               <div className="flex items-center gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
@@ -685,14 +857,25 @@ export function AgentPanel({
       >
         <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
           <span className="truncate">
-            Contexto: {activeFile ? activeFile : "Projeto completo"}
-            {memoryFileKey ? ` · ${memoryFileKey} ativo` : ""}
+            {activeFile ? activeFile : "Projeto completo"}
+            {memoryFileKey ? ` · ${memoryFileKey}` : ""}
           </span>
-          {consoleErrors.length > 0 && (
-            <span className="text-red-600 dark:text-red-400 shrink-0 tabular-nums">
-              {consoleErrors.length} erro(s) no console
-            </span>
-          )}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoApply}
+                onChange={(e) => setAutoApply(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-700 w-3 h-3"
+              />
+              <span>Auto-aplicar</span>
+            </label>
+            {consoleErrors.length > 0 && (
+              <span className="text-red-600 dark:text-red-400 tabular-nums">
+                {consoleErrors.length} erro(s)
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex items-end gap-2">

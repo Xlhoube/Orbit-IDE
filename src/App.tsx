@@ -139,7 +139,7 @@ export default function App() {
     return saved !== "light";
   });
 
-  const [engine, setEngine] = useState<AgentEngineMode>("integrated");
+  const [engine, setEngine] = useState<AgentEngineMode>("auto");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draftPrompt, setDraftPrompt] = useState("");
   const [consoleEntries, setConsoleEntries] = useState<ConsoleEntry[]>([]);
@@ -614,6 +614,32 @@ export default function App() {
     }
   }
 
+  function revertChanges(messageId: string, changes: ProposedChange[]) {
+    setFiles((prev) => {
+      const next = { ...prev };
+      for (const ch of changes) {
+        if (ch.before === null) {
+          delete next[ch.path];
+          if (window.orbitDesktop?.isElectron && localFolderPath) {
+            void window.orbitDesktop.deleteFile(localFolderPath, ch.path);
+          }
+        } else {
+          next[ch.path] = ch.before;
+          void writeToLocalHandleIfConnected(ch.path, ch.before);
+        }
+      }
+      return next;
+    });
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, changesStatus: "rejected" } : m))
+    );
+    if (inspectedDiff?.messageId === messageId) {
+      setInspectedDiff(null);
+      setCenterMode("split");
+    }
+    setReloadNonce((n) => n + 1);
+  }
+
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
       {/* Top Bar */}
@@ -1019,6 +1045,7 @@ export default function App() {
             }
             onApplyChanges={applyChanges}
             onRejectChanges={rejectChanges}
+            onRevertChanges={revertChanges}
             onInspectDiff={(change, messageId) => {
               setInspectedDiff({ change, messageId });
               setCenterMode("diff");

@@ -235,10 +235,25 @@ export async function runChromeGeminiAgent(
   }
 
   const prompt = buildStructuredCodePrompt(userPrompt, files, activeFile, consoleErrors);
-  const session = await factory.create({
-    systemPrompt:
-      "Você é um assistente de programação conciso. Sempre retorne arquivos modificados usando blocos <<FILE path=\"...\">> ... <</FILE>>.",
-  });
+  let session;
+  try {
+    session = await factory.create({
+      systemPrompt:
+        'Você é um assistente de programação conciso. Sempre retorne arquivos modificados usando blocos <<FILE path="...">> ... <</FILE>>.',
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err || "");
+    if (
+      raw.toLowerCase().includes("unable to create") ||
+      raw.toLowerCase().includes("not available") ||
+      raw.toLowerCase().includes("unavailable")
+    ) {
+      throw new Error(
+        "O Gemini Nano local do Chrome não conseguiu iniciar uma sessão neste navegador/dispositivo. Use a aba 'Integrado' ou 'Gemini Web' acima, ou habilite o modelo local em chrome://flags."
+      );
+    }
+    throw err;
+  }
 
   try {
     let fullOutput = "";

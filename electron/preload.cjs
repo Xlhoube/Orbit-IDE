@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld("orbitDesktop", {
   isElectron: true,
   platform: process.platform,
   openFolder: () => ipcRenderer.invoke("orbit:open-folder"),
+  getSourceRoot: () => ipcRenderer.invoke("orbit:get-source-root"),
+  selectSourceRoot: () => ipcRenderer.invoke("orbit:select-source-root"),
   writeFile: (folderPath, relativePath, content) =>
     ipcRenderer.invoke("orbit:write-file", { folderPath, relativePath, content }),
   deleteFile: (folderPath, relativePath) =>

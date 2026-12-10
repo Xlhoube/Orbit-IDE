@@ -1,0 +1,35 @@
+name: Build Desktop Executable
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install --legacy-peer-deps
+      - run: npm install -D electron electron-builder --legacy-peer-deps
+      - run: npm run desktop:dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orbit-IDE-Windows
+          path: |
+            release/*.exe
+      - name: Publish Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Orbit IDE Desktop (Última Versão)
+          files: release/*.exe
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

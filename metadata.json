@@ -1,0 +1,6 @@
+{
+  "name": "Orbit IDE",
+  "description": "Agentic browser-based IDE with live preview, diff review, Chrome built-in Gemini Nano support, Gemini Web prompt bridge, and integrated Gemini coding agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
